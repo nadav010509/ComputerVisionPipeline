@@ -1,44 +1,77 @@
 import glob
 import os
 import cv2
-import pandas as pd
+import numpy as np
+from scipy.io import loadmat
 from ultralytics import YOLO
+from mot_io import Detection, save_mot
 
-# 1. טעינת מודל YOLO
-model = YOLO("yolov11n.pt")  # או yolo11n.pt
+# 1. נתיבים
+base_ucsd = r"C:\Nadav\ComputerVisionPipeline\data\UCSD"
+mat_path = r"C:\Nadav\ComputerVisionPipeline\data\UCSD\ucsdpeds_feats\features\Peds1_feats.mat"
+clip_name = "vidf1_33_000.y"
 
-# 2. איתור 200 התמונות של הקליפ הראשון (עדכן נתיב אם חילצת לתיקיית vidf)
-clip_dir = r"C:\Nadav\ComputerVisionPipeline\data\UCSD\archive\UCSD_Anomaly_Dataset.v1p2\UCSDped1\Test\Test001"
-frames = sorted(glob.glob(os.path.join(clip_dir, "*.tif")))  # אם הקבצים ב-png שנה ל-*.png
+matches = glob.glob(os.path.join(base_ucsd, "**", clip_name), recursive=True)
+if not matches:
+    raise FileNotFoundError(f"לא נמצאה התיקייה {clip_name} בתוך {base_ucsd}")
+clip_dir = matches[0]
+frames = sorted(glob.glob(os.path.join(clip_dir, "*.png")))
 
-print(f"Found {len(frames)} frames in {clip_dir}")
+# 2. טעינת ספירת האמת (Ground Truth) מ-Peds1_feats.mat עבור הקליפ הראשון (200 פריימים ראשונים)
+data = loadmat(mat_path, simplify_cells=True)
+gt_counts = np.array(data["cnt"][2][:len(frames)], dtype=int)
 
-# 3. הכנת קובץ וידאו לבדיקה ויזואלית
-first_img = cv2.imread(frames[0])
-h, w, _ = first_img.shape
-os.makedirs("outputs", exist_ok=True)
-out_video = cv2.VideoWriter(
-    r"outputs\test_yolo_ucsd.mp4",
-    cv2.VideoWriter_fourcc(*"mp4v"),
-    10.0,  # קצב הפריימים של UCSD הוא 10 FPS
-    (w, h)
-)
+# 3. הגדרת מסכת ROI (בגודל הפריים: 158x238)
+sample = cv2.imread(frames[0], cv2.IMREAD_GRAYSCALE)
+h, w = sample.shape
+roi_mask = np.ones((h, w), dtype=np.uint8) * 255
 
-yolo_counts = []
+# 4. טעינת מודל YOLO
+model = YOLO("yolo11s.pt")
 
-# 4. הרצת YOLO פריים אחר פריים (רק מחלקת person -> classes=[0])
-for frame_path in frames:
-    img = cv2.imread(frame_path)
-    results = model(img, classes=[0], conf=0.25, verbose=False)
-    
-    boxes = results[0].boxes.xyxy.cpu().numpy().astype(int)
-    yolo_counts.append(len(boxes))
-    
-    for x1, y1, x2, y2 in boxes:
-        cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 1)
-        
-    out_video.write(img)
+detections = []
+os.makedirs("results", exist_ok=True)
 
-out_video.release()
-print("Saved video to outputs\\test_yolo_ucsd.mp4")
-print("Sample YOLO counts (first 10 frames):", yolo_counts[:10])
+for frame_idx, frame_path in enumerate(frames, start=1):
+    gray = cv2.imread(frame_path, cv2.IMREAD_GRAYSCALE)
+    img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    res = model.predict(img, classes=[0], imgsz=640, conf=0.25, verbose=False)[0]
+    boxes = res.boxes.xyxy.cpu().numpy()
+    confs = res.boxes.conf.cpu().numpy()
+
+    in_roi_boxes = []
+    for (x1, y1, x2, y2), conf in zip(boxes, confs):
+        # חישוב נקודת העוגן (כפות הרגליים) ובדיקה שהיא בתוך מסכת ה-ROI
+        foot_x = int(min(max((x1 + x2) / 2, 0), w - 1))
+        foot_y = int(min(max(y2, 0), h - 1))
+
+        if roi_mask[foot_y, foot_x] > 0:
+            in_roi_boxes.append((x1, y1, x2, y2, conf))
+            detections.append(
+                Detection(
+                    track_id=-1,
+                    x=float(x1),
+                    y=float(y1),
+                    w=float(x2 - x1),
+                    h=float(y2 - y1),
+                    conf=float(conf),
+                    frame=frame_idx,
+                )
+            )
+
+    # שמירת תמונת דוגמה (פריים 100) עם התיבות והשוואה ל-GT
+    if frame_idx == 1:
+        gt_val = gt_counts[frame_idx - 1]
+        for x1, y1, x2, y2, conf in in_roi_boxes:
+            cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 1)
+        label = f"YOLO: {len(in_roi_boxes)} | GT: {gt_val}"
+        cv2.putText(img, label, (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+        preview_path = r"results\frame_with_boxes.png"
+        cv2.imwrite(preview_path, img)
+        print(f"Frame 100 -> {label} | Saved to {preview_path}")
+
+# 5. שמירת הזיהויים שב-ROI ל-results\det.txt
+out_det = r"results\det.txt"
+save_mot(out_det, detections)
+print(f"Saved {len(detections)} ROI-filtered detections to {out_det}")
